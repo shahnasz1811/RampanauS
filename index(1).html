@@ -9,6 +9,7 @@
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--ink);font:16px system-ui,sans-serif;color:var(--ink);overscroll-behavior:none}
 body{user-select:none;-webkit-user-select:none}
 #stage,iframe{position:absolute;inset:0;width:100%;height:100%;border:none}#stage{touch-action:none;cursor:grab;outline:none}#stage:active{cursor:grabbing}
+#cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none}
 [hidden]{display:none!important}
 header{position:absolute;top:max(env(safe-area-inset-top),16px);left:clamp(12px,3vw,40px);right:clamp(12px,3vw,40px);display:flex;justify-content:space-between;align-items:center;gap:7px;pointer-events:none}
 h1{margin:0;font:900 clamp(25px,4.2vw,43px)/1 Georgia,serif;letter-spacing:-.055em}
@@ -345,25 +346,72 @@ function getPlugin(){
  script.onerror=reject;document.head.append(script)
  })
 }
+// Scan once, then play markerless: after the card is detected, Kivicube is closed
+// and the phone's own camera becomes the background.
+let stream=null,video=null;
+function closeKivicube(){
+ if(!frame)return;const old=frame;frame=null;
+ try{Promise.resolve(window.kivicubeIframePlugin?.destroyKivicubeScene(old)).catch(()=>{})}catch{}
+ old.remove();
+}
+function stopCamera(){
+ stream?.getTracks().forEach(t=>t.stop());stream=null;
+ video?.remove();video=null;
+}
+async function startCamera(id){
+ // Some phones need a moment to release the camera after Kivicube closes, so retry.
+ for(let n=0;n<5;n++){
+  await new Promise(r=>setTimeout(r,250+n*250));
+  if(id!==token)return;
+  try{
+   const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
+   if(id!==token){s.getTracks().forEach(t=>t.stop());return}
+   stopCamera();stream=s;
+   video=document.createElement('video');video.id='cam';video.muted=video.autoplay=video.playsInline=true;
+   video.srcObject=s;$('cameraSlot').appendChild(video);
+   await video.play().catch(()=>{});
+   return true;
+  }catch{}
+ }
+ return false;
+}
+function showGame(){
+ canvas.hidden=false;$('progress').hidden=false;$('scan').hidden=true;
+ canvas.focus({preventScroll:true});hint();
+}
+async function unlock(id){
+ tracked=true;$('modeName').textContent='Rescan';showScan('Card found! Starting the game…');
+ closeKivicube();
+ const ok=await startCamera(id);
+ if(id!==token)return;
+ if(!ok){ar=false;document.body.classList.remove('camera')} // no camera: use the painted background
+ showGame();
+}
 async function scan(){
  if(!window.isSecureContext||location.protocol==='file:'){
  showScan('Open the hosted HTTPS game on your phone to use AR.');return}
  const id=++token;ar=true;tracked=false;cancel();
- if(frame){const old=frame;frame=null;try{window.kivicubeIframePlugin?.destroyKivicubeScene(old)}catch{}old.remove();}document.body.classList.add('camera');
+ closeKivicube();stopCamera();document.body.classList.add('camera');
  canvas.hidden=true;$('hint').textContent='';$('progress').hidden=true;$('modeName').textContent='Retry AR';showScan('Opening Kivicube…');
  try{
  const api=await getPlugin();if(token!==id)return;
  const f=frame=document.createElement('iframe');f.title='Kivicube Rampanau image tracking';f.allow='camera; autoplay; fullscreen; gyroscope; accelerometer; xr-spatial-tracking';
  $('cameraSlot').appendChild(f);
- const on=(name,fn)=>f.addEventListener(name,e=>{if(id===token)fn(e)});
- on('ready',()=>{if(!tracked)showScan('Tap Start, then aim at the card.')});
- on('sceneStart',()=>{if(!tracked)showScan('Keep the whole Rampanau card in view.')});
- on('tracked',()=>{tracked=true;canvas.hidden=false;canvas.focus({preventScroll:true});$('progress').hidden=false;$('scan').hidden=true;hint()});
- on('lostTrack',()=>{tracked=false;cancel();canvas.hidden=true;$('progress').hidden=true;$('hint').textContent='';showScan('Paused • Point back at the Rampanau card.')});
- on('error',()=>{if(!tracked)showScan('AR unavailable. Check camera permission and the Scene ID, or tap Retry AR.')});
+ const on=(name,fn)=>f.addEventListener(name,e=>{if(id===token&&!tracked)fn(e)});
+ on('ready',()=>showScan('Tap Start, then aim at the card.'));
+ on('sceneStart',()=>showScan('Scan the Rampanau card once to start.'));
+ on('tracked',()=>unlock(id));
+ on('error',()=>showScan('AR unavailable. Check camera permission and the Scene ID, or tap Retry AR.'));
  await api.openKivicubeScene(f,{sceneId:SCENE_ID,cameraPosition:'back',hideTakePhoto:true});
- }catch(err){if(id===token)showScan('Could not open Kivicube. Tap Retry AR to try again.')}
+ }catch(err){if(id===token&&!tracked)showScan('Could not open Kivicube. Tap Retry AR to try again.')}
 }
+// Phones can freeze the camera when the app is switched away; bring it back.
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden||!ar||!tracked||!video)return;
+ const t=stream?.getVideoTracks()[0];
+ if(!t||t.readyState==='ended'||t.muted){const id=token;startCamera(id)}
+ else video.play().catch(()=>{});
+});
 $('mode').onclick=scan;
 let last=performance.now();
 function animate(now){const dt=clamp((now-last)/1000,0,.05);last=now;if(!pause()){tick(dt);draw()}requestAnimationFrame(animate)}
